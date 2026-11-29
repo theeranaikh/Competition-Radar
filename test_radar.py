@@ -9,7 +9,8 @@ from pydantic import ValidationError
 from bot import RadarBot, deadline_label, near_deadline, thread_title
 from database import Database, Forum
 from scheduler import Scheduler
-from search_verify import BANGKOK, CHECK_DEADLINE, Competition, Decision, Page, accept, pick_discoveries, web_url
+from search_verify import (BANGKOK, CHECK_DEADLINE, Competition, Decision, Discovery, Page,
+                           accept, parse_html, pick_discoveries, web_url)
 
 NOW = datetime(2026, 11, 30, 8, tzinfo=BANGKOK)
 SOURCE = "https://organizer.example/hackathon"
@@ -54,6 +55,12 @@ def event(name=TITLE, days=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_empty_main_uses_registration_text_in_body(self):
+        page = parse_html(SOURCE, b'<body><main></main><section>Applications are open until 30 November 2026. '
+                         b'<a href="https://apply.example/hackathon">Apply now</a></section></body>', "utf-8")
+        self.assertIn("Applications are open until 30 November 2026", page.text)
+        self.assertEqual(page.links, (FORM,))
+
     def test_evidence_wins_over_model_urls_and_guesses(self):
         decision = accept({**RECORD, "source_url": "https://guessed.example"}, PAGES, NOW)
         self.assertEqual(decision.competition.source_url, SOURCE)
@@ -154,7 +161,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
 
         async def discover(now):
             calls.append(("discover", None))
-            return [expired, closed, new]
+            return Discovery([expired, closed, new], found=5, checked=4, errors=1)
 
         async def refresh(entry, now):
             return {
@@ -172,7 +179,8 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             ("delete", expired.name), ("delete", closed.name), ("update", extended.name),
             ("discover", None), ("publish", new.name),
         ])
-        self.assertEqual((counts.deleted, counts.updated, counts.posted, counts.errors), (2, 1, 1, 0))
+        self.assertEqual((counts.deleted, counts.updated, counts.posted, counts.errors), (2, 1, 1, 1))
+        self.assertEqual((counts.found, counts.checked, counts.verified), (5, 4, 3))
 
     async def test_already_deleted_thread_is_recorded(self):
         db = Database(":memory:")

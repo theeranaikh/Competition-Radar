@@ -19,6 +19,9 @@ class Counts:
     updated: int = 0
     deleted: int = 0
     errors: int = 0
+    found: int = 0
+    checked: int = 0
+    verified: int = 0
 
 
 class Scheduler:
@@ -100,14 +103,18 @@ class Scheduler:
                     self.discord_error(config, post, exc, counts)
 
         try:
-            discovered = await self.verifier.discover(datetime.now(BANGKOK))
+            discovery = await self.verifier.discover(datetime.now(BANGKOK))
         except SearchError as exc:
             counts.errors += 1
             log.warning("Could not discover competitions: %s", exc)
             return counts
 
+        counts.found = discovery.found
+        counts.checked = discovery.checked
+        counts.verified = len(discovery.competitions)
+        counts.errors += discovery.errors
         for config, channel in forums:
-            for event in discovered:
+            for event in discovery.competitions:
                 if event.expired(datetime.now(BANGKOK)):
                     continue
                 post, created = self.db.reserve(config.guild_id, event)

@@ -178,6 +178,14 @@ class Decision:
     status: Status
 
 
+@dataclass(frozen=True)
+class Discovery:
+    competitions: list[Competition]
+    found: int
+    checked: int
+    errors: int = 0
+
+
 class SearchError(RuntimeError):
     pass
 
@@ -526,19 +534,19 @@ class SearchVerifier:
             return None
         return decision
 
-    async def discover(self, now: datetime) -> list[Competition]:
+    async def discover(self, now: datetime) -> Discovery:
         year = now.astimezone(BANGKOK).year
         queries = [(f"{query} ({year} OR {year + 1} OR {year + 543} OR {year + 544})", lang)
                    for lang, group in QUERIES.items() for query in group]
         # The provider may enforce a per-second limit even when HTTP sessions are concurrent.
         hits = []
+        search_errors = 0
         for query, lang in queries:
             try:
                 hits.append(await self.search(query, lang, count=4))
             except SearchError as exc:
+                search_errors += 1
                 log.warning("%s", exc)
-        if not hits:
-            raise SearchError("Discovery could not search any query")
         urls = unique_urls(link for group in hits for link in group)
         bundles = await asyncio.gather(*(self.pages_for(link) for link in urls))
         unique = {url_key(pages[0].url): pages for pages in bundles if pages}
@@ -548,12 +556,14 @@ class SearchVerifier:
         for result in results:
             if isinstance(result, BaseException) and not isinstance(result, SearchError):
                 raise result
-        if failures:
-            if len(failures) == len(results):
-                raise failures[0]
-            log.warning("AI verification failed for %d discovery candidates", len(failures))
+        for failure in failures:
+            log.warning("Could not verify discovery candidate: %s", failure)
         decisions = [result for result in results if isinstance(result, Decision)]
-        return pick_discoveries(decisions)
+        discovery = Discovery(pick_discoveries(decisions), len(urls), len(unique) - len(failures),
+                              search_errors + len(failures))
+        log.info("Discovery: found=%d checked=%d verified=%d errors=%d",
+                 discovery.found, discovery.checked, len(discovery.competitions), discovery.errors)
+        return discovery
 
     async def refresh(self, existing: Competition, now: datetime) -> Decision | None:
         async def extra():
@@ -591,6 +601,10 @@ def parse_html(url: str, html: bytes, charset: str | None) -> Page | None:
     for element in soup(["script", "style", "template", "noscript", "svg", "iframe"]):
         element.decompose()
     content = soup.find("main") or soup.find("article") or soup
+    text = " ".join(content.stripped_strings)
+    if len(text) < 30 and content is not soup:
+        content = soup.body or soup
+        text = " ".join(content.stripped_strings)
     forms = []
     details = []
     for element in content.find_all("a", href=True):
@@ -600,7 +614,6 @@ def parse_html(url: str, html: bytes, charset: str | None) -> Page | None:
             forms.append(urljoin(url, href))
         elif DETAIL_LINK.search(label):
             details.append(urljoin(url, href))
-    text = " ".join(content.stripped_strings)
     if soup.title and soup.title.get_text(strip=True):
         text = soup.title.get_text(strip=True) + " " + text
     if len(text) < 30 or len(url) > 512:
