@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -30,6 +30,7 @@ APPLY_LINK = re.compile(
     r"eventpop|zipevent|devpost|forms\.gle|forms\.office|forms\.cloud\.microsoft|/forms/", re.I
 )
 DETAIL_LINK = re.compile(r"รายละเอียด|อ่านเพิ่มเติม|official (?:website|page)|details|learn more", re.I)
+DIRECTORY_APPLY = re.compile(r"\bapply now\b|\bregister now\b|สมัครเลย|สมัครตอนนี้", re.I)
 CLOSED = re.compile(
     r"\b(?:applications?|registration|registrations) (?:(?:is|are|has|have|now|been) )*(?:closed|ended)\b"
     r"|\b(?:sold out|no longer accepting|not open)\b"
@@ -170,6 +171,7 @@ class Page:
     url: str
     text: str
     links: tuple[str, ...] = ()
+    listings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -493,7 +495,7 @@ class SearchVerifier:
             for page in pending:
                 redirects = tuple(target.url for link in page.links
                                   if (target := fetched.get(url_key(link))) and target.url != link)
-                pages[url_key(page.url)] = Page(page.url, page.text, page.links + redirects)
+                pages[url_key(page.url)] = replace(page, links=page.links + redirects)
             pending = []
             for page in linked:
                 if page and url_key(page.url) not in pages:
@@ -564,6 +566,12 @@ class SearchVerifier:
                 log.warning("%s", exc)
         urls = unique_urls(link for group in hits for link in group)
         bundles = await asyncio.gather(*(self.pages_for(link) for link in urls))
+        known = {url_key(url) for url in urls}
+        known.update(url_key(pages[0].url) for pages in bundles if pages)
+        # shortcut: expand one level of directory links, revisit the budget if directory coverage is too low.
+        leads = [url for url in unique_urls(link for pages in bundles if pages for link in pages[0].listings)
+                 if url_key(url) not in known][:6]
+        bundles.extend(await asyncio.gather(*(self.pages_for(link) for link in leads)))
         unique = {url_key(pages[0].url): pages for pages in bundles if pages}
         results = await asyncio.gather(*(self.verify(pages, now) for pages in unique.values()),
                                        return_exceptions=True)
@@ -574,7 +582,7 @@ class SearchVerifier:
         for failure in failures:
             log.warning("Could not verify discovery candidate: %s", failure)
         decisions = [result for result in results if isinstance(result, Decision)]
-        discovery = Discovery(pick_discoveries(decisions), len(urls), len(unique) - len(failures),
+        discovery = Discovery(pick_discoveries(decisions), len(urls) + len(leads), len(unique) - len(failures),
                               search_errors + len(failures))
         log.info("Discovery: found=%d checked=%d verified=%d errors=%d",
                  discovery.found, discovery.checked, len(discovery.competitions), discovery.errors)
@@ -622,13 +630,18 @@ def parse_html(url: str, html: bytes, charset: str | None) -> Page | None:
         text = " ".join(content.stripped_strings)
     forms = []
     details = []
+    listings = []
+    host = urlsplit(url).hostname.removeprefix("www.")
     for element in content.find_all("a", href=True):
         href = element["href"]
         label = element.get_text(" ", strip=True)
+        absolute = urljoin(url, href)
+        if DIRECTORY_APPLY.search(label):
+            listings.append(absolute)
         if APPLY_LINK.search(f"{label} {href}"):
-            forms.append(urljoin(url, href))
+            forms.append(absolute)
         elif DETAIL_LINK.search(label):
-            details.append(urljoin(url, href))
+            details.append(absolute)
     if soup.title and soup.title.get_text(strip=True):
         text = soup.title.get_text(strip=True) + " " + text
     if len(text) < 30 or len(url) > 512:
@@ -638,7 +651,8 @@ def parse_html(url: str, html: bytes, charset: str | None) -> Page | None:
     forms = [link for link in unique_urls(forms) if url_key(link) != key]
     details = [link for link in unique_urls(details) if url_key(link) != key]
     links = unique_urls((*forms[:1], *details[:2], *forms[1:], *details[2:]))
-    return Page(url, text[:8500], tuple(links)[:10])
+    listings = [link for link in unique_urls(listings) if urlsplit(link).hostname.removeprefix("www.") != host]
+    return Page(url, text[:8500], tuple(links)[:10], tuple(listings[:6]) if len(listings) >= 3 else ())
 
 
 def pick_discoveries(decisions: list[Decision]) -> list[Competition]:

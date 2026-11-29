@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from bot import RadarBot, deadline_label, near_deadline, thread_title
 from database import Database, Forum
 from scheduler import Counts, Scheduler
-from search_verify import (BANGKOK, CHECK_DEADLINE, Competition, Decision, Discovery, Page,
+from search_verify import (BANGKOK, CHECK_DEADLINE, Competition, Decision, Discovery, Page, SearchVerifier,
                            accept, parse_html, pick_discoveries, web_url)
 
 NOW = datetime(2026, 11, 30, 8, tzinfo=BANGKOK)
@@ -136,6 +136,30 @@ class DatabaseTests(unittest.TestCase):
             self.assertFalse(created)
             self.assertEqual(duplicate.status, "deleted")
         self.assertTrue(db.reserve(2, event())[1])
+
+
+class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_directory_lead_is_verified_with_its_own_registration_page(self):
+        directory = "https://listings.example/hackathons"
+        links = [f"https://other{i}.example/contest" for i in range(3)] + [SOURCE]
+        html = "".join(f'<a href="{link}">Apply now</a>' for link in links)
+        page = parse_html(directory, html.encode(), "utf-8")
+        self.assertEqual(page.listings, tuple(links))
+
+        async def bundle(url):
+            return [page] if url == directory else PAGES if url == SOURCE else []
+
+        async def verify(pages, now):
+            return accept(RECORD, pages, now) if pages == PAGES else None
+
+        verifier = object.__new__(SearchVerifier)
+        verifier.search = AsyncMock(return_value=[directory])
+        verifier.pages_for = AsyncMock(side_effect=bundle)
+        verifier.verify = AsyncMock(side_effect=verify)
+        discovery = await verifier.discover(NOW)
+
+        self.assertEqual([event.source_url for event in discovery.competitions], [SOURCE])
+        self.assertEqual((discovery.found, discovery.checked, discovery.errors), (5, 2, 0))
 
 
 class SchedulerTests(unittest.IsolatedAsyncioTestCase):
