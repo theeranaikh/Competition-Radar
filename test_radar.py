@@ -55,6 +55,29 @@ def event(name=TITLE, days=0):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_thai_deadline_uses_explicit_year_on_same_page(self):
+        deadline = "4 ธ.ค. 23:59 น. ปิดรับสมัคร"
+        edition = "4 ถึง 12 ธ.ค. 2569"
+        open_text = "เปิดรับสมัครแล้ว"
+        raw = {
+            **RECORD,
+            "deadline_date": "2026-12-04",
+            "deadline_at": "2026-12-04T23:59:00+07:00",
+            "deadline_quote": deadline,
+            "event_dates": edition,
+            "event_quote": edition,
+            "status_quote": open_text,
+        }
+        source = f"{TITLE} in Bangkok, Thailand. Organized by Bangkok Lab. {edition}"
+        form = f"{FORM_TEXT} {open_text}"
+        pages = [Page(SOURCE, f"{source} {deadline}", (FORM,)), Page(FORM, form)]
+        decision = accept(raw, pages, NOW)
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.competition.deadline_date, date(2026, 12, 4))
+        self.assertIsNone(accept(raw, [Page(SOURCE, source, (FORM,)), Page(FORM, f"{form} {deadline}")], NOW))
+        self.assertIsNone(accept({**raw, "deadline_at": "2027-12-04T23:59:00+07:00",
+                                  "deadline_date": "2027-12-04"}, pages, NOW))
+
     def test_empty_main_uses_registration_text_in_body(self):
         page = parse_html(SOURCE, b'<body><main></main><section>Applications are open until 30 November 2026. '
                          b'<a href="https://apply.example/hackathon">Apply now</a></section></body>', "utf-8")

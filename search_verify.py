@@ -33,7 +33,7 @@ DETAIL_LINK = re.compile(r"รายละเอียด|อ่านเพิ�
 CLOSED = re.compile(
     r"\b(?:applications?|registration|registrations) (?:(?:is|are|has|have|now|been) )*(?:closed|ended)\b"
     r"|\b(?:sold out|no longer accepting|not open)\b"
-    r"|ปิดรับสมัครแล้ว|ปิดการรับสมัครแล้ว|หมดเขตรับสมัครแล้ว"
+    r"|(?<!เ)ปิดรับสมัครแล้ว|ปิดการรับสมัครแล้ว|หมดเขตรับสมัครแล้ว"
     r"|ไม่เปิดรับ(?:คำตอบ|การตอบกลับ)|ไม่รับคำตอบแล้ว", re.I
 )
 OPEN_NOW = re.compile(
@@ -201,7 +201,7 @@ MONTHS = (
 THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 
 
-def dates_in(quote: str) -> set[date]:
+def dates_in(quote: str, year_context: str = "") -> set[date]:
     quote = fold(quote).translate(THAI_DIGITS)
     dates = set()
 
@@ -222,12 +222,20 @@ def dates_in(quote: str) -> set[date]:
         add(y, b, a)
         add(y, a, b)
     year = r"[\s,]*(?:พ\.?\s*ศ\.?\s*)?(\d{4}|\d{2})(?!\d)"
+    context_dates = dates_in(year_context) if year_context else set()
+    context_years = {d.year for d in context_dates}
+    context_months = {d.month for d in context_dates}
+    context_year = str(context_years.pop()) if len(context_years) == 1 else None
     for number, (en, th, abbr) in enumerate(MONTHS, 1):
         month = rf"(?:{en}|{en[:3]}\.?|{th}|{re.escape(abbr)})"
-        for d, y in re.findall(rf"(?<!\d)(\d{{1,2}})(?:st|nd|rd|th)?\s*{month}{year}", quote):
+        day_month = rf"(?<!\d)(\d{{1,2}})(?:st|nd|rd|th)?\s*{month}"
+        for d, y in re.findall(day_month + year + r"(?!\s*[:h]\d)", quote):
             add(y, number, d)
         for d, y in re.findall(rf"(?<![a-z]){month}\s+(\d{{1,2}})(?:st|nd|rd|th)?{year}", quote):
             add(y, number, d)
+        if context_year and number in context_months:
+            for d in re.findall(day_month + r"(?!\s*\d{2,4}(?!\d|[:h]\d))", quote):
+                add(context_year, number, d)
     return dates
 
 
@@ -319,18 +327,22 @@ def accept(raw: dict, pages: list[Page], now: datetime) -> Decision | None:
         quote = item.deadline_quote
         if not quote or not any(fold(quote) in page for page in evidence_pages):
             return None
+        context = item.event_quote or ""
+        if not context or not any(fold(quote) in page and fold(context) in page for page in evidence_pages):
+            context = ""
+        deadline_dates = dates_in(quote) or dates_in(quote, context)
         if item.deadline_at is not None:
             at = item.deadline_at
             zone = offset_in(quote)
-            if (at.utcoffset() is None or at.date() not in dates_in(quote)
+            if (at.utcoffset() is None or at.date() not in deadline_dates
                     or at.time() not in clocks_in(quote)
                     or (zone is None and not (at.utcoffset() == timedelta(hours=7) and re.search(
-                        r"ประเทศไทย|กรุงเทพ|\bThailand\b|\bBangkok\b", item.region_quote, re.I
+                        r"ประเทศไทย|กรุงเทพ|จุฬา|\bThailand\b|\bBangkok\b", item.region_quote, re.I
                     )))
                     or (zone is not None and at.utcoffset() != zone)
                     or at.astimezone(BANGKOK).date() != item.deadline_date):
                 return None
-        elif item.deadline_date not in dates_in(quote):
+        elif item.deadline_date not in deadline_dates:
             return None
     elif item.deadline_at is not None or item.deadline_quote is not None:
         return None
@@ -382,6 +394,9 @@ opens_quote and event_quote use short verbatim continuous substrings from the su
 pages. For event_dates and prizes use verbatim snippets from the source, otherwise null. Dates use
 Gregorian YYYY-MM-DD, converting Buddhist Era when needed. deadline_date is the
 Bangkok date. deadline_at is ISO 8601 with the time and UTC offset of the source.
+If the deadline states day and month without year, quote it verbatim and put the
+event date with its explicit year and same month in event_quote on that same page.
+For Thai local time, prefer quoting the actual Thai venue in region_quote.
 Only set deadline_at when a clock and timezone are evidenced or the organizer
 explicitly uses Thai local time (Thailand-based event with no foreign timezone);
 otherwise use null. When exact time is unverifiable, keep an evidenced date only.
@@ -511,7 +526,7 @@ class SearchVerifier:
                         {"role": "system", "content": SYSTEM},
                         {"role": "user", "content": json.dumps(content, ensure_ascii=False)},
                     ]},
-                    allow_redirects=False, timeout=aiohttp.ClientTimeout(total=50),
+                    allow_redirects=False, timeout=aiohttp.ClientTimeout(total=80),
                 ) as response:
                     if response.status != 200:
                         raise SearchError(f"AI verification HTTP {response.status}")
