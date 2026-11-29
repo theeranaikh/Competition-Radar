@@ -1,0 +1,145 @@
+import asyncio
+import logging
+from dataclasses import dataclass
+from datetime import datetime, time
+
+import discord
+from discord.ext import tasks
+
+from database import Database, Forum, Post
+from search_verify import BANGKOK, SOURCE_RANK, Competition, SearchError, SearchVerifier
+
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Counts:
+    posted: int = 0
+    updated: int = 0
+    deleted: int = 0
+    errors: int = 0
+
+
+class Scheduler:
+    def __init__(self, bot, db: Database, verifier: SearchVerifier):
+        self.bot = bot
+        self.db = db
+        self.verifier = verifier
+        self.lock = asyncio.Lock()
+
+    @tasks.loop(time=time(8, tzinfo=BANGKOK))
+    async def daily(self):
+        try:
+            counts = await self.run()
+            log.info("Daily run: %s", counts)
+        except Exception:
+            log.exception("Daily run failed")
+
+    @daily.before_loop
+    async def before_daily(self):
+        await self.bot.wait_until_ready()
+
+    async def run(self, guild_id: int | None = None) -> Counts:
+        async with self.lock:
+            return await self.run_locked(guild_id)
+
+    async def run_locked(self, guild_id: int | None = None) -> Counts:
+        counts = Counts()
+        selected = [forum for forum in self.db.forums() if guild_id is None or forum.guild_id == guild_id]
+        forums = []
+        for config in selected:
+            try:
+                channel = await self.bot.fetch_channel(config.forum_channel_id)
+                if isinstance(channel, discord.ForumChannel) and channel.guild.id == config.guild_id:
+                    forums.append((config, channel))
+                else:
+                    counts.errors += 1
+            except discord.HTTPException as exc:
+                log.warning("Cannot access forum %s (HTTP %s)", config.forum_channel_id, exc.status)
+                counts.errors += 1
+        if not forums:
+            return counts
+
+        now = datetime.now(BANGKOK)
+        active = {config.guild_id: self.db.active(config.guild_id) for config, _ in forums}
+        events = {post.competition.model_dump_json(): post.competition
+                  for posts in active.values() for post in posts}
+        refresh_slots = asyncio.Semaphore(5)
+
+        async def refresh(event):
+            async with refresh_slots:
+                try:
+                    return await self.verifier.refresh(event, now)
+                except SearchError as exc:
+                    counts.errors += 1
+                    log.warning("Could not refresh %r: %s", event.name, exc)
+                    return None
+
+        refreshed = dict(zip(events, await asyncio.gather(*(refresh(event) for event in events.values()))))
+        rechecked = set()
+        for config, channel in forums:
+            for post in active[config.guild_id]:
+                decision = refreshed[post.competition.model_dump_json()]
+                if decision:
+                    rechecked.add(post.id)
+                event = post.competition
+                if decision and decision.status == "open":
+                    event = use_update(event, decision.competition)
+                try:
+                    closed = (decision and decision.status == "closed"
+                              and SOURCE_RANK[decision.competition.source_tier] <= SOURCE_RANK[event.source_tier])
+                    if closed or event.expired(datetime.now(BANGKOK)):
+                        await self.bot.delete_post(channel, post)
+                        counts.deleted += 1
+                    elif post.thread_id:
+                        counts.updated += await self.bot.update_post(config, channel, post, event)
+                    elif decision and decision.status == "open":
+                        counts.posted += await self.bot.publish(config, channel, post, event, recover=True)
+                except discord.HTTPException as exc:
+                    self.discord_error(config, post, exc, counts)
+
+        try:
+            discovered = await self.verifier.discover(datetime.now(BANGKOK))
+        except SearchError as exc:
+            counts.errors += 1
+            log.warning("Could not discover competitions: %s", exc)
+            return counts
+
+        for config, channel in forums:
+            for event in discovered:
+                if event.expired(datetime.now(BANGKOK)):
+                    continue
+                post, created = self.db.reserve(config.guild_id, event)
+                if post is None or post.status == "deleted":
+                    continue
+                try:
+                    if post.thread_id:
+                        if post.id in rechecked:
+                            continue
+                        counts.updated += await self.bot.update_post(
+                            config, channel, post, use_update(post.competition, event)
+                        )
+                    else:
+                        counts.posted += await self.bot.publish(config, channel, post, event, recover=not created)
+                except discord.HTTPException as exc:
+                    self.discord_error(config, post, exc, counts)
+        return counts
+
+    @staticmethod
+    def discord_error(config: Forum, post: Post, exc: discord.HTTPException, counts: Counts) -> None:
+        counts.errors += 1
+        log.warning("Discord operation for guild %s and post %s failed (HTTP %s)",
+                    config.guild_id, post.id, exc.status)
+
+
+def use_update(previous: Competition, candidate: Competition) -> Competition:
+    if SOURCE_RANK[candidate.source_tier] > SOURCE_RANK[previous.source_tier]:
+        return previous
+    if candidate.deadline_date is None:
+        return candidate.model_copy(update={
+            "deadline_date": previous.deadline_date, "deadline_at": previous.deadline_at,
+        })
+    if candidate.deadline_date == previous.deadline_date and candidate.deadline_at is None:
+        return candidate.model_copy(update={"deadline_at": previous.deadline_at})
+    return candidate
