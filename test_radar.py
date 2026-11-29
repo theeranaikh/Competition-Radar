@@ -139,6 +139,20 @@ class DatabaseTests(unittest.TestCase):
 
 
 class SchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_daily_notification_prefers_update_channel(self):
+        permissions = SimpleNamespace(view_channel=True, send_messages=True)
+        system = SimpleNamespace(name="general", send=AsyncMock())
+        update = SimpleNamespace(name="update", send=AsyncMock(),
+                                 permissions_for=lambda member: permissions)
+        guild = SimpleNamespace(me=object(), system_channel=system,
+                                text_channels=[system, update], rules_channel=None)
+        scheduler = Scheduler(SimpleNamespace(get_guild=lambda guild_id: guild), None, None)
+
+        await scheduler.notify_daily(1, "Daily report")
+
+        update.send.assert_awaited_once_with("Daily report")
+        system.send.assert_not_awaited()
+
     async def test_daily_reports_success_partial_and_failed_in_system_channel(self):
         db = Database(":memory:")
         self.addCleanup(db.close)

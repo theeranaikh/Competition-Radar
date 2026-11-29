@@ -57,7 +57,8 @@ class Scheduler:
     async def notify_daily(self, guild_id: int, message: str) -> None:
         guild = self.bot.get_guild(guild_id)
         if guild and guild.me:
-            channels = dict.fromkeys((guild.system_channel, *guild.text_channels))
+            update = discord.utils.get(guild.text_channels, name="update")
+            channels = (update,) if update else dict.fromkeys((guild.system_channel, *guild.text_channels))
             for channel in channels:
                 if channel is None or channel == guild.rules_channel:
                     continue
