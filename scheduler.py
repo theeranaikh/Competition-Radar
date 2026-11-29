@@ -33,11 +33,44 @@ class Scheduler:
 
     @tasks.loop(time=time(8, tzinfo=BANGKOK))
     async def daily(self):
-        try:
-            counts = await self.run()
-            log.info("Daily run: %s", counts)
-        except Exception:
-            log.exception("Daily run failed")
+        for forum in self.db.forums():
+            try:
+                counts = await self.run(forum.guild_id)
+                log.info("Daily run for guild %s: %s", forum.guild_id, counts)
+                if not counts.errors:
+                    status = "สำเร็จ"
+                elif counts.checked or counts.posted or counts.updated or counts.deleted:
+                    status = "สำเร็จบางส่วน"
+                else:
+                    status = "ไม่สำเร็จ"
+                message = (
+                    f"**Competition Radar รอบ 08:00 น. · {status}**\n"
+                    f"พบ {counts.found} ลิงก์ · ตรวจแล้ว {counts.checked} · ผ่านเกณฑ์ {counts.verified} งาน\n"
+                    f"โพสต์ {counts.posted} · อัปเดต {counts.updated} · ลบ {counts.deleted} · "
+                    f"ข้อผิดพลาด {counts.errors}"
+                )
+            except Exception:
+                log.exception("Daily run failed for guild %s", forum.guild_id)
+                message = "**Competition Radar รอบ 08:00 น. · ไม่สำเร็จ**\nรอบนี้หยุดก่อนจบ ดูรายละเอียดใน log ของบอท"
+            await self.notify_daily(forum.guild_id, message)
+
+    async def notify_daily(self, guild_id: int, message: str) -> None:
+        guild = self.bot.get_guild(guild_id)
+        if guild and guild.me:
+            channels = dict.fromkeys((guild.system_channel, *guild.text_channels))
+            for channel in channels:
+                if channel is None or channel == guild.rules_channel:
+                    continue
+                permissions = channel.permissions_for(guild.me)
+                if not permissions.view_channel or not permissions.send_messages:
+                    continue
+                try:
+                    sent = await channel.send(message)
+                    log.info("Daily status for guild %s sent to %s", guild_id, sent.jump_url)
+                    return
+                except discord.HTTPException as exc:
+                    log.warning("Cannot send daily status to channel %s (HTTP %s)", channel.id, exc.status)
+        log.warning("No writable text channel for daily status in guild %s", guild_id)
 
     @daily.before_loop
     async def before_daily(self):

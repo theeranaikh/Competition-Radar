@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from bot import RadarBot, deadline_label, near_deadline, thread_title
 from database import Database, Forum
-from scheduler import Scheduler
+from scheduler import Counts, Scheduler
 from search_verify import (BANGKOK, CHECK_DEADLINE, Competition, Decision, Discovery, Page,
                            accept, parse_html, pick_discoveries, web_url)
 
@@ -139,6 +139,27 @@ class DatabaseTests(unittest.TestCase):
 
 
 class SchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_daily_reports_success_partial_and_failed_in_system_channel(self):
+        db = Database(":memory:")
+        self.addCleanup(db.close)
+        for guild_id in (1, 2, 3, 4):
+            db.save_forum(Forum(guild_id, guild_id + 10, {}))
+        permissions = SimpleNamespace(view_channel=True, send_messages=True)
+        channel = AsyncMock()
+        channel.permissions_for = lambda member: permissions
+        guild = SimpleNamespace(me=object(), system_channel=channel, text_channels=[], rules_channel=None)
+        scheduler = Scheduler(SimpleNamespace(get_guild=lambda guild_id: guild), db, None)
+        scheduler.run = AsyncMock(side_effect=[Counts(), Counts(checked=2, errors=1), Counts(errors=1),
+                                               RuntimeError("test failure")])
+        with self.assertLogs("scheduler", level="ERROR"):
+            await Scheduler.daily.coro(scheduler)
+        reports = [call.args[0] for call in channel.send.await_args_list]
+        self.assertEqual(len(reports), 4)
+        self.assertIn("· สำเร็จ**", reports[0])
+        self.assertIn("· สำเร็จบางส่วน**", reports[1])
+        self.assertIn("· ไม่สำเร็จ**", reports[2])
+        self.assertIn("· ไม่สำเร็จ**", reports[3])
+
     async def test_setup_permission_error_replies(self):
         db = Database(":memory:")
         self.addCleanup(db.close)
