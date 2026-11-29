@@ -147,6 +147,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         send = AsyncMock()
         interaction = SimpleNamespace(response=SimpleNamespace(send_message=send))
         command = bot.tree.get_command("setup")
+        self.assertEqual(command.parameters, [])
         await command._invoke_error_handlers(
             interaction, discord.app_commands.MissingPermissions(["manage_channels"])
         )

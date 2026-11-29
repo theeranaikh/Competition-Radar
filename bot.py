@@ -123,11 +123,7 @@ class RadarBot(discord.Client):
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_channels=True)
     @app_commands.checks.has_permissions(manage_channels=True)
-    @app_commands.describe(name="ชื่อห้อง Forum", category="หมวดหมู่ Discord สำหรับห้อง Forum")
-    async def setup_command(
-        self, interaction: discord.Interaction, name: app_commands.Range[str, 1, 100] = "tech-ai-competitions",
-        category: discord.CategoryChannel | None = None,
-    ):
+    async def setup_command(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await interaction.edit_original_response(content="กำลังเตรียมห้อง Forum และค้นหาการแข่งขันรอบแรก…")
         guild = interaction.guild
@@ -149,7 +145,7 @@ class RadarBot(discord.Client):
                         await interaction.edit_original_response(content="เปิด Community ใน Server Settings ก่อนสร้างห้อง Forum")
                         return
                     channel = await guild.create_forum(
-                        name.strip() or "tech-ai-competitions", category=category, topic=FORUM_TOPIC,
+                        "tech-ai-competitions", topic=FORUM_TOPIC,
                         available_tags=[discord.ForumTag(name=tag) for tag in TAGS],
                         reason="Competition Radar /setup",
                     )
@@ -163,7 +159,7 @@ class RadarBot(discord.Client):
                 f"ข้อผิดพลาด {counts.errors}"
             ))
         except discord.Forbidden:
-            await interaction.edit_original_response(content="บอทไม่มีสิทธิ์สร้างหรือจัดการห้อง Forum ในหมวดหมู่นี้")
+            await interaction.edit_original_response(content="บอทไม่มีสิทธิ์สร้างหรือจัดการห้อง Forum")
         except Exception:
             log.exception("Setup failed for guild %s", guild.id)
             if not interaction.is_expired():
