@@ -11,7 +11,7 @@ from bot import RadarBot, deadline_label, near_deadline, thread_title
 from database import Database, Forum
 from scheduler import Counts, Scheduler
 from search_verify import (BANGKOK, CHECK_DEADLINE, Competition, Decision, Discovery, Page, SearchError, SearchVerifier,
-                           accept, parse_html, pick_discoveries, web_url)
+                           VerificationRetries, accept, parse_html, pick_discoveries, web_url)
 
 NOW = datetime(2026, 11, 30, 8, tzinfo=BANGKOK)
 SOURCE = "https://organizer.example/hackathon"
@@ -150,13 +150,21 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict("os.environ", {"AI_API_KEY": "test", "AI_MODEL": "test", "SERPER_API_KEY": "test"}):
             verifier = SearchVerifier(session)
 
-        result = await verifier.verify(PAGES, NOW)
+        retries = VerificationRetries()
+        result = await verifier.verify(PAGES, NOW, retries=retries)
         self.assertEqual(result.competition.name, TITLE)
         self.assertEqual(session.post.call_count, 2)
+        self.assertEqual(retries, VerificationRetries(attempted=1, recovered=1))
 
         with self.assertRaisesRegex(SearchError, "TimeoutError"):
-            await verifier.verify(PAGES, NOW)
+            await verifier.verify(PAGES, NOW, retries=retries)
         self.assertEqual(session.post.call_count, 4)
+        self.assertEqual(retries, VerificationRetries(attempted=2, recovered=1))
+
+        response.json.return_value = {"choices": [{"message": {"content": "null"}}]}
+        session.post.side_effect = [TimeoutError, response]
+        self.assertIsNone(await verifier.verify(PAGES, NOW, retries=retries))
+        self.assertEqual(retries, VerificationRetries(attempted=3, recovered=2))
 
     async def test_directory_lead_is_verified_with_its_own_registration_page(self):
         directory = "https://listings.example/hackathons"
@@ -168,7 +176,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         async def bundle(url):
             return [page] if url == directory else PAGES if url == SOURCE else []
 
-        async def verify(pages, now):
+        async def verify(pages, now, *, retries):
             return accept(RECORD, pages, now) if pages == PAGES else None
 
         verifier = object.__new__(SearchVerifier)
@@ -207,7 +215,8 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         channel.permissions_for = lambda member: permissions
         guild = SimpleNamespace(me=object(), system_channel=channel, text_channels=[], rules_channel=None)
         scheduler = Scheduler(SimpleNamespace(get_guild=lambda guild_id: guild), db, None)
-        scheduler.run = AsyncMock(side_effect=[Counts(), Counts(checked=2, errors=1), Counts(errors=1),
+        scheduler.run = AsyncMock(side_effect=[Counts(), Counts(checked=2, errors=1,
+                                                                retries=VerificationRetries(2, 1)), Counts(errors=1),
                                                RuntimeError("test failure")])
         with self.assertLogs("scheduler", level="ERROR"), patch("scheduler.datetime", wraps=datetime) as clock:
             clock.now.return_value = NOW.replace(hour=14, minute=3)
@@ -219,6 +228,8 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("ID การแจ้งเตือน `CR-20261130-1400`", report)
         self.assertIn("· สำเร็จ**", reports[0])
         self.assertIn("· สำเร็จบางส่วน**", reports[1])
+        self.assertIn("ข้อผิดพลาดค้าง 1", reports[1])
+        self.assertIn("ลองตรวจใหม่หลังหมดเวลา 2 รายการ · สำเร็จ 1 · ยังตรวจไม่สำเร็จ 1", reports[1])
         self.assertIn("· ไม่สำเร็จ**", reports[2])
         self.assertIn("· ไม่สำเร็จ**", reports[3])
 
@@ -266,11 +277,15 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             calls.append(("publish", candidate.name))
             return True
 
-        async def discover(now):
+        async def discover(now, *, retries):
+            retries.attempted += 1
             calls.append(("discover", None))
             return Discovery([expired, closed, new], found=5, checked=4, errors=1)
 
-        async def refresh(entry, now):
+        async def refresh(entry, now, *, retries):
+            if entry.name == extended.name:
+                retries.attempted += 1
+                retries.recovered += 1
             return {
                 closed.name: Decision(closed, "closed"),
                 extended.name: Decision(event(days=4), "open"),
@@ -288,6 +303,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual((counts.deleted, counts.updated, counts.posted, counts.errors), (2, 1, 1, 1))
         self.assertEqual((counts.found, counts.checked, counts.verified), (5, 4, 3))
+        self.assertEqual(counts.retries, VerificationRetries(attempted=2, recovered=1))
 
     async def test_already_deleted_thread_is_recorded(self):
         db = Database(":memory:")

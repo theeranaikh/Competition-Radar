@@ -188,6 +188,12 @@ class Discovery:
     errors: int = 0
 
 
+@dataclass
+class VerificationRetries:
+    attempted: int = 0
+    recovered: int = 0
+
+
 class SearchError(RuntimeError):
     pass
 
@@ -505,7 +511,8 @@ class SearchVerifier:
                 break
         return list(pages.values())
 
-    async def verify(self, pages: list[Page], now: datetime, previous: Competition | None = None) -> Decision | None:
+    async def verify(self, pages: list[Page], now: datetime, previous: Competition | None = None,
+                     *, retries: VerificationRetries | None = None) -> Decision | None:
         if not pages:
             return None
         schema = Evidence.model_json_schema()
@@ -539,26 +546,30 @@ class SearchVerifier:
                     except TimeoutError:
                         if attempt == 1:
                             raise
+                        if retries is not None:
+                            retries.attempted += 1
                         log.info("Retrying AI verification after timeout")
                 text = payload["choices"][0]["message"]["content"].strip()
                 text = re.sub(r"^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$", "", text, flags=re.I)
                 raw = json.loads(text)
-                if raw is None:
-                    return None
-                if not isinstance(raw, dict):
+                if raw is not None and not isinstance(raw, dict):
                     raise ValueError("expected JSON object or null")
             except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, IndexError, AttributeError, TypeError) as exc:
                 raise SearchError(f"AI verification response failed ({type(exc).__name__})") from None
         try:
-            decision = accept(raw, pages, now)
+            decision = accept(raw, pages, now) if raw is not None else None
         except (ValidationError, ValueError):
+            if attempt:
+                raise SearchError("AI verification returned malformed evidence after retry") from None
             log.info("Discarded malformed evidence")
             return None
+        if attempt and retries is not None:
+            retries.recovered += 1
         if decision and previous and name_key(decision.competition.name) != name_key(previous.name):
             return None
         return decision
 
-    async def discover(self, now: datetime) -> Discovery:
+    async def discover(self, now: datetime, *, retries: VerificationRetries | None = None) -> Discovery:
         year = now.astimezone(BANGKOK).year
         queries = [(f"{query} ({year} OR {year + 1} OR {year + 543} OR {year + 544})", lang)
                    for lang, group in QUERIES.items() for query in group]
@@ -580,7 +591,7 @@ class SearchVerifier:
                  if url_key(url) not in known][:6]
         bundles.extend(await asyncio.gather(*(self.pages_for(link) for link in leads)))
         unique = {url_key(pages[0].url): pages for pages in bundles if pages}
-        results = await asyncio.gather(*(self.verify(pages, now) for pages in unique.values()),
+        results = await asyncio.gather(*(self.verify(pages, now, retries=retries) for pages in unique.values()),
                                        return_exceptions=True)
         failures = [result for result in results if isinstance(result, SearchError)]
         for result in results:
@@ -595,7 +606,8 @@ class SearchVerifier:
                  discovery.found, discovery.checked, len(discovery.competitions), discovery.errors)
         return discovery
 
-    async def refresh(self, existing: Competition, now: datetime) -> Decision | None:
+    async def refresh(self, existing: Competition, now: datetime,
+                      *, retries: VerificationRetries | None = None) -> Decision | None:
         async def extra():
             try:
                 thai = bool(re.search(r"[ก-๙]", existing.name))
@@ -612,7 +624,7 @@ class SearchVerifier:
         additions = await asyncio.gather(*(self.pages_for(link) for link in unique_urls(search)
                                            if url_key(link) not in known))
         pages = {url_key(page.url): page for page in (*original, *(p for bundle in additions for p in bundle))}
-        return await self.verify(list(pages.values()), now, existing)
+        return await self.verify(list(pages.values()), now, existing, retries=retries)
 
 
 def unique_urls(values) -> list[str]:

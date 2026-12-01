@@ -1,13 +1,13 @@
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 
 import discord
 from discord.ext import tasks
 
 from database import Database, Forum, Post
-from search_verify import BANGKOK, SOURCE_RANK, Competition, SearchError, SearchVerifier
+from search_verify import BANGKOK, SOURCE_RANK, Competition, SearchError, SearchVerifier, VerificationRetries
 
 
 log = logging.getLogger(__name__)
@@ -23,6 +23,17 @@ class Counts:
     found: int = 0
     checked: int = 0
     verified: int = 0
+    retries: VerificationRetries = field(default_factory=VerificationRetries)
+
+    def summary(self) -> str:
+        pending = self.retries.attempted - self.retries.recovered
+        return (
+            f"พบ {self.found} ลิงก์ · ตรวจแล้ว {self.checked} · ผ่านเกณฑ์ {self.verified} งาน\n"
+            f"โพสต์ {self.posted} · อัปเดต {self.updated} · ลบ {self.deleted} · "
+            f"ข้อผิดพลาดค้าง {self.errors}\n"
+            f"ลองตรวจใหม่หลังหมดเวลา {self.retries.attempted} รายการ · "
+            f"สำเร็จ {self.retries.recovered} · ยังตรวจไม่สำเร็จ {pending}"
+        )
 
 
 class Scheduler:
@@ -54,13 +65,7 @@ class Scheduler:
                     status = "สำเร็จบางส่วน"
                 else:
                     status = "ไม่สำเร็จ"
-                message = (
-                    f"**{heading} · {status}**\n"
-                    f"{reference}\n"
-                    f"พบ {counts.found} ลิงก์ · ตรวจแล้ว {counts.checked} · ผ่านเกณฑ์ {counts.verified} งาน\n"
-                    f"โพสต์ {counts.posted} · อัปเดต {counts.updated} · ลบ {counts.deleted} · "
-                    f"ข้อผิดพลาด {counts.errors}"
-                )
+                message = f"**{heading} · {status}**\n{reference}\n{counts.summary()}"
             except Exception:
                 log.exception("Daily run %s failed for guild %s", report_id, forum.guild_id)
                 message = f"**{heading} · ไม่สำเร็จ**\n{reference}\nรอบนี้หยุดก่อนจบ ดูรายละเอียดใน log ของบอท"
@@ -119,7 +124,7 @@ class Scheduler:
         async def refresh(event):
             async with refresh_slots:
                 try:
-                    return await self.verifier.refresh(event, now)
+                    return await self.verifier.refresh(event, now, retries=counts.retries)
                 except SearchError as exc:
                     counts.errors += 1
                     log.warning("Could not refresh %r: %s", event.name, exc)
@@ -149,7 +154,7 @@ class Scheduler:
                     self.discord_error(config, post, exc, counts)
 
         try:
-            discovery = await self.verifier.discover(datetime.now(BANGKOK))
+            discovery = await self.verifier.discover(datetime.now(BANGKOK), retries=counts.retries)
         except SearchError as exc:
             counts.errors += 1
             log.warning("Could not discover competitions: %s", exc)

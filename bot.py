@@ -152,12 +152,7 @@ class RadarBot(discord.Client):
                 config = Forum(guild.id, channel.id, {tag.name: tag.id for tag in channel.available_tags})
                 self.db.save_forum(config)
                 counts = await self.scheduler.run_locked(guild.id)
-            await interaction.edit_original_response(content=(
-                f"{channel.mention}\nพบ {counts.found} ลิงก์ · ตรวจแล้ว {counts.checked} · "
-                f"ผ่านเกณฑ์ {counts.verified} งาน\n"
-                f"โพสต์ {counts.posted} · อัปเดต {counts.updated} · ลบ {counts.deleted} · "
-                f"ข้อผิดพลาด {counts.errors}"
-            ))
+            await interaction.edit_original_response(content=f"{channel.mention}\n{counts.summary()}")
         except discord.Forbidden:
             await interaction.edit_original_response(content="บอทไม่มีสิทธิ์สร้างหรือจัดการห้อง Forum")
         except Exception:
