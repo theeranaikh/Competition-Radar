@@ -1,7 +1,8 @@
+import json
 import unittest
 from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 from pydantic import ValidationError
@@ -9,7 +10,7 @@ from pydantic import ValidationError
 from bot import RadarBot, deadline_label, near_deadline, thread_title
 from database import Database, Forum
 from scheduler import Counts, Scheduler
-from search_verify import (BANGKOK, CHECK_DEADLINE, Competition, Decision, Discovery, Page, SearchVerifier,
+from search_verify import (BANGKOK, CHECK_DEADLINE, Competition, Decision, Discovery, Page, SearchError, SearchVerifier,
                            accept, parse_html, pick_discoveries, web_url)
 
 NOW = datetime(2026, 11, 30, 8, tzinfo=BANGKOK)
@@ -139,6 +140,24 @@ class DatabaseTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ai_verification_retries_one_timeout(self):
+        response = AsyncMock()
+        response.__aenter__.return_value = response
+        response.status = 200
+        response.json.return_value = {"choices": [{"message": {"content": json.dumps(RECORD)}}]}
+        session = MagicMock()
+        session.post.side_effect = [TimeoutError, response, TimeoutError, TimeoutError]
+        with patch.dict("os.environ", {"AI_API_KEY": "test", "AI_MODEL": "test", "SERPER_API_KEY": "test"}):
+            verifier = SearchVerifier(session)
+
+        result = await verifier.verify(PAGES, NOW)
+        self.assertEqual(result.competition.name, TITLE)
+        self.assertEqual(session.post.call_count, 2)
+
+        with self.assertRaisesRegex(SearchError, "TimeoutError"):
+            await verifier.verify(PAGES, NOW)
+        self.assertEqual(session.post.call_count, 4)
+
     async def test_directory_lead_is_verified_with_its_own_registration_page(self):
         directory = "https://listings.example/hackathons"
         links = [f"https://other{i}.example/contest" for i in range(3)] + [SOURCE]

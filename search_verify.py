@@ -521,18 +521,25 @@ class SearchVerifier:
         }
         async with self.ai_slots:
             try:
-                async with self.session.post(
-                    self.base_url + "/chat/completions",
-                    headers={"Authorization": "Bearer " + self.ai_key},
-                    json={"model": self.model, "messages": [
-                        {"role": "system", "content": SYSTEM},
-                        {"role": "user", "content": json.dumps(content, ensure_ascii=False)},
-                    ]},
-                    allow_redirects=False, timeout=aiohttp.ClientTimeout(total=80),
-                ) as response:
-                    if response.status != 200:
-                        raise SearchError(f"AI verification HTTP {response.status}")
-                    payload = await response.json()
+                for attempt in range(2):
+                    try:
+                        async with self.session.post(
+                            self.base_url + "/chat/completions",
+                            headers={"Authorization": "Bearer " + self.ai_key},
+                            json={"model": self.model, "messages": [
+                                {"role": "system", "content": SYSTEM},
+                                {"role": "user", "content": json.dumps(content, ensure_ascii=False)},
+                            ]},
+                            allow_redirects=False, timeout=aiohttp.ClientTimeout(total=80),
+                        ) as response:
+                            if response.status != 200:
+                                raise SearchError(f"AI verification HTTP {response.status}")
+                            payload = await response.json()
+                        break
+                    except TimeoutError:
+                        if attempt == 1:
+                            raise
+                        log.info("Retrying AI verification after timeout")
                 text = payload["choices"][0]["message"]["content"].strip()
                 text = re.sub(r"^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$", "", text, flags=re.I)
                 raw = json.loads(text)
