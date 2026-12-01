@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 import discord
 from discord.ext import tasks
@@ -11,6 +11,7 @@ from search_verify import BANGKOK, SOURCE_RANK, Competition, SearchError, Search
 
 
 log = logging.getLogger(__name__)
+RUN_TIMES = tuple(time(hour, tzinfo=BANGKOK) for hour in (8, 14, 20))
 
 
 @dataclass
@@ -31,12 +32,22 @@ class Scheduler:
         self.verifier = verifier
         self.lock = asyncio.Lock()
 
-    @tasks.loop(time=time(8, tzinfo=BANGKOK))
+    @tasks.loop(time=RUN_TIMES)
     async def daily(self):
+        now = datetime.now(BANGKOK)
+        slot = max(
+            datetime.combine(day, run_time)
+            for day in (now.date() - timedelta(days=1), now.date())
+            for run_time in RUN_TIMES
+            if datetime.combine(day, run_time) <= now
+        )
+        report_id = slot.strftime("CR-%Y%m%d-%H%M")
+        heading = f"Competition Radar วันที่ {slot:%d/%m/%Y} รอบ {slot:%H:%M} น."
+        reference = f"ID การแจ้งเตือน `{report_id}`"
         for forum in self.db.forums():
             try:
                 counts = await self.run(forum.guild_id)
-                log.info("Daily run for guild %s: %s", forum.guild_id, counts)
+                log.info("Daily run %s for guild %s: %s", report_id, forum.guild_id, counts)
                 if not counts.errors:
                     status = "สำเร็จ"
                 elif counts.checked or counts.posted or counts.updated or counts.deleted:
@@ -44,14 +55,15 @@ class Scheduler:
                 else:
                     status = "ไม่สำเร็จ"
                 message = (
-                    f"**Competition Radar รอบ 08:00 น. · {status}**\n"
+                    f"**{heading} · {status}**\n"
+                    f"{reference}\n"
                     f"พบ {counts.found} ลิงก์ · ตรวจแล้ว {counts.checked} · ผ่านเกณฑ์ {counts.verified} งาน\n"
                     f"โพสต์ {counts.posted} · อัปเดต {counts.updated} · ลบ {counts.deleted} · "
                     f"ข้อผิดพลาด {counts.errors}"
                 )
             except Exception:
-                log.exception("Daily run failed for guild %s", forum.guild_id)
-                message = "**Competition Radar รอบ 08:00 น. · ไม่สำเร็จ**\nรอบนี้หยุดก่อนจบ ดูรายละเอียดใน log ของบอท"
+                log.exception("Daily run %s failed for guild %s", report_id, forum.guild_id)
+                message = f"**{heading} · ไม่สำเร็จ**\n{reference}\nรอบนี้หยุดก่อนจบ ดูรายละเอียดใน log ของบอท"
             await self.notify_daily(forum.guild_id, message)
 
     async def notify_daily(self, guild_id: int, message: str) -> None:

@@ -1,5 +1,5 @@
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -178,6 +178,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         system.send.assert_not_awaited()
 
     async def test_daily_reports_success_partial_and_failed_in_system_channel(self):
+        self.assertEqual(Scheduler.daily.time, [time(hour, tzinfo=BANGKOK) for hour in (8, 14, 20)])
         db = Database(":memory:")
         self.addCleanup(db.close)
         for guild_id in (1, 2, 3, 4):
@@ -189,10 +190,14 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         scheduler = Scheduler(SimpleNamespace(get_guild=lambda guild_id: guild), db, None)
         scheduler.run = AsyncMock(side_effect=[Counts(), Counts(checked=2, errors=1), Counts(errors=1),
                                                RuntimeError("test failure")])
-        with self.assertLogs("scheduler", level="ERROR"):
+        with self.assertLogs("scheduler", level="ERROR"), patch("scheduler.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW.replace(hour=14, minute=3)
             await Scheduler.daily.coro(scheduler)
         reports = [call.args[0] for call in channel.send.await_args_list]
         self.assertEqual(len(reports), 4)
+        for report in reports:
+            self.assertIn("วันที่ 30/11/2026 รอบ 14:00 น.", report)
+            self.assertIn("ID การแจ้งเตือน `CR-20261130-1400`", report)
         self.assertIn("· สำเร็จ**", reports[0])
         self.assertIn("· สำเร็จบางส่วน**", reports[1])
         self.assertIn("· ไม่สำเร็จ**", reports[2])
